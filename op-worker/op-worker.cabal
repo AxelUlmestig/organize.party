@@ -20,7 +20,7 @@ executable op-worker
                     , Op.Worker.Jobs.PollS3FileUpload
                     , Op.Worker.Jobs.ProcessAwsSnsWebhookMessage
                     , Op.Worker.Jobs.SendEmail
-    build-depends:    base ^>=4.19.2.0
+    build-depends:    base >=4.19 && <5
                     , aeson
                     , aeson-qq
                     , bytestring

@@ -1,5 +1,5 @@
 # build the server
-FROM haskell:9.8.4 AS build-server
+FROM haskell:9.10.3-bookworm AS build-server
 WORKDIR /
 
 # Install dependencies for adding the PostgreSQL repository

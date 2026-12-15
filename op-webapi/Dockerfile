@@ -1,5 +1,5 @@
 # build the server
-FROM haskell:9.8.4 AS build-server
+FROM haskell:9.10.3-bookworm AS build-server
 WORKDIR /
 
 # Install dependencies for adding the PostgreSQL repository
@@ -75,15 +75,16 @@ RUN apk update && apk add --no-cache curl make
 #   && chmod +x elm \
 #   && mv elm /usr/local/bin/
 
+# 0.19.2 publishes an official arm64 binary, so the third-party fork that
+# used to cover that architecture is no longer needed
+ARG ELM_VERSION=0.19.2
 RUN ARCH=$(uname -m) && \
-    if [ "$ARCH" = "x86_64" ]; then \
-        ELM_URL="https://github.com/elm/compiler/releases/download/0.19.1/binary-for-linux-64-bit.gz"; \
-    elif [ "$ARCH" = "aarch64" ]; then \
-        ELM_URL="https://github.com/lydell/compiler/releases/download/0.19.1/binary-for-linux-arm-64-bit.gz"; \
-    else \
-        echo "Unsupported architecture: $ARCH"; \
-        exit 1; \
-    fi && \
+    case "$ARCH" in \
+      x86_64)  ELM_ARCH=linux-x64 ;; \
+      aarch64) ELM_ARCH=linux-arm ;; \
+      *) echo "Unsupported architecture: $ARCH"; exit 1 ;; \
+    esac && \
+    ELM_URL="https://github.com/elm/compiler/releases/download/${ELM_VERSION}/elm-${ELM_VERSION}-${ELM_ARCH}.gz" && \
     curl -L -o elm.gz "$ELM_URL" && \
     gunzip elm.gz && \
     chmod +x elm && \
