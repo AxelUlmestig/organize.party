@@ -48,6 +48,8 @@
           fpcloud.packages.${system}.fpcloud
           pkgs.docker
           pkgs.jq
+          # make upgrade-fpcloud asks the control plane for the current release
+          pkgs.curl
         ];
 
         LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
