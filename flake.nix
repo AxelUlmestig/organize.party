@@ -7,7 +7,7 @@
     # tag rather than a branch: the platform, CLI and OpenTofu provider release
     # on one version number, so this is the same release infra/main.tf pins the
     # provider to, and moving either is a deliberate edit to both
-    fpcloud.url = "github:fogpipe/cloud-cli/v0.205.0";
+    fpcloud.url = "github:fogpipe/cloud-cli/v0.310.0";
     # fpcloud.inputs.nixpkgs.follows = "nixpkgs";
   };
 
@@ -48,6 +48,8 @@
           fpcloud.packages.${system}.fpcloud
           pkgs.docker
           pkgs.jq
+          # make upgrade-fpcloud asks the control plane for the current release
+          pkgs.curl
         ];
 
         LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [

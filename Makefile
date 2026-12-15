@@ -33,7 +33,7 @@ deploy: project images apply
 
 .PHONY: project
 project: require-org
-	$(TF) init -upgrade -input=false
+	$(TF) init -input=false
 	$(TF) apply $(TFVAR) -target=fpcloud_project.organizeparty
 
 .PHONY: images
@@ -55,6 +55,28 @@ plan: require-org
 .PHONY: logs
 logs: require-org
 	fpcloud app logs webapi --org $(ORG) --project organizeparty --since 1h --follow
+
+# Bump both fpcloud pins to the current release and regenerate the provider
+# lock. The CLI, the provider and the control plane share one version number,
+# and the platform refuses any client below its minimum — a floor that moves in
+# jumps with no notice, so this is a thing you run, not a thing you react to.
+# The version is read over plain HTTP rather than with `fpcloud version`,
+# because the moment you need this most is the moment the pinned CLI is the one
+# being refused. Read `fpcloud changelog` before committing: the bump is
+# mechanical, judging what broke is not.
+.PHONY: upgrade-fpcloud
+upgrade-fpcloud:
+	@v=$$(curl -fsS https://api.cloud.fogpipe.com/version | jq -r .latest_release); \
+	case "$$v" in v[0-9]*) ;; *) echo "could not read the latest release"; exit 1 ;; esac; \
+	echo "bumping both pins to $$v"; \
+	sed -i "s|github:fogpipe/cloud-cli/v[0-9.]*|github:fogpipe/cloud-cli/$$v|" flake.nix; \
+	sed -i "/fpcloud *= *{/,/}/s|version *= *\"[^\"]*\"|version = \"= $${v#v}\"|" infra/main.tf; \
+	nix flake update fpcloud; \
+	$(TF) init -upgrade -input=false; \
+	echo; \
+	echo "read what changed, then commit all four:"; \
+	echo "  fpcloud changelog"; \
+	echo "  git add flake.nix flake.lock infra/main.tf infra/.terraform.lock.hcl"
 
 # --- Self-hosted deployment -----------------------------------------------
 #
