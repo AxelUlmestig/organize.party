@@ -6,7 +6,7 @@ terraform {
   required_providers {
     fpcloud = {
       source  = "fogpipe/fpcloud"
-      version = "= 0.288.0"
+      version = "= 0.310.0"
     }
   }
 }

@@ -23,16 +23,16 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1795603282,
-        "narHash": "sha256-ynnq6GvrC8VeUuVSc/P4QKLcgBmMoZ7JcyV4yek407M=",
+        "lastModified": 1797150312,
+        "narHash": "sha256-QA0+qRDK7WRn0CKmxam3pfskzxehlu2dtnLdzYnSuLo=",
         "owner": "fogpipe",
         "repo": "cloud-cli",
-        "rev": "c0368849b4b727a8df6483a605e2a804c8721b08",
+        "rev": "add52dd5e6f1c5fa3400f783b5591a7cc75fea46",
         "type": "github"
       },
       "original": {
         "owner": "fogpipe",
-        "ref": "v0.288.0",
+        "ref": "v0.310.0",
         "repo": "cloud-cli",
         "type": "github"
       }
