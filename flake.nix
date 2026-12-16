@@ -51,6 +51,12 @@
           pkgs.zstd
           pkgs.postgresql
           pkgs.pkg-config
+          # Browsers for the suite in frontend/test. nixpkgs ties this to one
+          # playwright release (1.61.1 here) and lays the browsers out under
+          # the revision numbers that release looks for, so the npm pin in
+          # frontend/test/package.json has to name the same version. Let them
+          # drift and playwright goes looking for chromium-1181 in a directory
+          # holding chromium-1228, and every test dies on a missing executable.
           pkgs.playwright-driver.browsers
           pkgs.sqitchPg
 
