@@ -13,7 +13,7 @@
 # account that has `owner`; `editor` cannot manage service accounts or IAM.
 #
 #   fpcloud --project organizeparty sa create deployer
-#   fpcloud --project organizeparty sa list        # note the frozen id
+#   fpcloud --project organizeparty sa list        # note the email
 #
 #   # `editor`, not the app.deployer/registry.writer pair the docs give for a
 #   # plain `fpcloud app deploy`: this workflow applies the whole project —
@@ -35,7 +35,9 @@
 #     --service-account <id>
 #
 # Then, in the repo's settings:
-#   - variables FPCLOUD_DEPLOY_SA (that frozen id), FPCLOUD_ORG (the
+#   - variables FPCLOUD_DEPLOY_SA (that email, not the uuid beside it: the
+#     auth action hands this string to the token exchange as the audience,
+#     and the email is the only form documented for it), FPCLOUD_ORG (the
 #     organization's opaque id — the registry path is built from it), and
 #     SMTP_SERVER and SMTP_PORT, which name a relay and a well-known port and
 #     hide nothing
