@@ -163,6 +163,12 @@ jobs:
           LOG_LEVEL: LevelDebug
           SMTP_SERVER: localhost
           SMTP_PORT: 1025
+          # Empty, but they have to be *set*: the worker refuses to start
+          # unless both are present, and mailhog asks for no credentials.
+          # .env.example gives them the same empty values, which is why this
+          # only ever broke in CI, where the env block replaces that file.
+          SMTP_LOGIN: ''
+          SMTP_PASSWORD: ''
           # the webapi builds an aws env at startup, so it needs to find *some*
           # credentials. nothing in the test suite talks to aws.
           AWS_ACCESS_KEY_ID: dummy
@@ -171,9 +177,20 @@ jobs:
         run: |
           "$WEBAPI_BIN" > webapi.log 2>&1 &
           "$WORKER_BIN" > worker.log 2>&1 &
+          worker_pid=$!
           for _ in $(seq 1 60); do
+            # The worker listens on no port, so nothing here would notice it
+            # dying -- and it dies immediately on a missing env variable
+            # rather than hanging. Left unchecked the suite runs against a
+            # dead worker, no mail is ever delivered, and every test that
+            # waits for an email burns its full timeout to say so.
+            if ! kill -0 "$worker_pid" 2>/dev/null; then
+              echo "the worker exited during startup" >&2
+              cat worker.log >&2
+              exit 1
+            fi
             if curl -sf http://localhost:8081 > /dev/null; then
-              echo "webapi is up"
+              echo "webapi and worker are up"
               exit 0
             fi
             sleep 1
