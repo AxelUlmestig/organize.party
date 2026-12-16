@@ -35,13 +35,17 @@
 #     --service-account <id>
 #
 # Then, in the repo's settings:
-#   - variables FPCLOUD_DEPLOY_SA (that frozen id) and FPCLOUD_ORG (the
-#     organization's opaque id — the registry path is built from it)
+#   - variables FPCLOUD_DEPLOY_SA (that frozen id), FPCLOUD_ORG (the
+#     organization's opaque id — the registry path is built from it), and
+#     SMTP_SERVER and SMTP_PORT, which name a relay and a well-known port and
+#     hide nothing
 #   - a `production` environment holding TF_STATE_ACCESS_KEY_ID,
 #     TF_STATE_SECRET_ACCESS_KEY (the state bucket's scoped key) and
-#     SMTP_SERVER, SMTP_PORT, SMTP_LOGIN and SMTP_PASSWORD -- the same four
-#     names the worker reads and .env spells, copied from
-#     infra/secrets.auto.tfvars
+#     SMTP_LOGIN and SMTP_PASSWORD. Those two are the pair SMTP AUTH is made
+#     of, and with SES the login is an IAM access key id — which is why
+#     main.tf puts both through fpcloud_secret and secret_env while the
+#     server and port go in plain env. Same names the worker reads and .env
+#     spells, copied from infra/secrets.auto.tfvars
 #
 # And the state bucket itself, plus the backend block in infra/main.tf that
 # names it. Until that exists, preflight stops the run.
@@ -148,8 +152,8 @@ jobs:
       TF_VAR_image_tag: ${{ needs.image.outputs.tag }}
       # Each has a default in infra/main.tf, so a name misspelled here does not
       # fail the apply -- it deploys an unconfigured relay and mail stops.
-      TF_VAR_smtp_server: ${{ secrets.SMTP_SERVER }}
-      TF_VAR_smtp_port: ${{ secrets.SMTP_PORT }}
+      TF_VAR_smtp_server: ${{ vars.SMTP_SERVER }}
+      TF_VAR_smtp_port: ${{ vars.SMTP_PORT }}
       TF_VAR_smtp_login: ${{ secrets.SMTP_LOGIN }}
       TF_VAR_smtp_password: ${{ secrets.SMTP_PASSWORD }}
     steps:

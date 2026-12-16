@@ -95,9 +95,13 @@ variable "smtp_port" {
   default = "587"
 }
 
+# sensitive, like the password: SMTP AUTH is the pair, and with SES the login
+# is an IAM access key id. main.tf already treats it as one, putting it through
+# fpcloud_secret and secret_env rather than plain env.
 variable "smtp_login" {
-  type    = string
-  default = "unconfigured"
+  type      = string
+  sensitive = true
+  default   = "unconfigured"
 }
 
 variable "smtp_password" {
