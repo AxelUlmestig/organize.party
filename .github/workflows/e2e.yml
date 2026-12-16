@@ -54,6 +54,7 @@ jobs:
           sudo apt-get install -y libpq-dev zlib1g-dev libzstd-dev pkg-config
 
       - uses: haskell-actions/setup@v2
+        id: setup
         with:
           ghc-version: ${{ env.GHC_VERSION }}
           cabal-version: ${{ env.CABAL_VERSION }}
@@ -66,14 +67,28 @@ jobs:
       # own cache, then falls back to master's, which is what the `push: master`
       # trigger above keeps warm. nothing else is needed to get that behaviour.
       # ---------------------------------------------------------------------
+      # Two paths, because the compiled dependencies are not in CABAL_DIR.
+      # haskell-actions/setup appends `store-dir: $HOME/.cabal/store` to the
+      # cabal config and cabal takes the last definition, so CABAL_DIR ends up
+      # holding the package index and the downloaded tarballs while every
+      # built library goes to $HOME/.cabal/store. Caching CABAL_DIR alone
+      # therefore cached the downloads and none of the compilation: the key
+      # hit, 267MB came back, and all 238 dependencies were rebuilt anyway.
+      # The action publishes the real location, so ask it rather than guess.
+      #
+      # The v2 in the key is deliberate. The old key is still in the cache
+      # holding a store-less archive, and an exact hit on it would skip the
+      # save below and keep the whole thing broken forever.
       - name: Restore cabal store
         id: cabal-store
         uses: actions/cache/restore@v6
         with:
-          path: ${{ env.CABAL_DIR }}
-          key: cabal-${{ runner.os }}-ghc${{ env.GHC_VERSION }}-${{ hashFiles('cabal.project', 'cabal.project.freeze', 'op-*/*.cabal') }}
+          path: |
+            ${{ env.CABAL_DIR }}
+            ${{ steps.setup.outputs.cabal-store }}
+          key: cabal-v2-${{ runner.os }}-ghc${{ env.GHC_VERSION }}-${{ hashFiles('cabal.project', 'cabal.project.freeze', 'op-*/*.cabal') }}
           restore-keys: |
-            cabal-${{ runner.os }}-ghc${{ env.GHC_VERSION }}-
+            cabal-v2-${{ runner.os }}-ghc${{ env.GHC_VERSION }}-
 
       - name: Restore build artifacts
         uses: actions/cache/restore@v6
@@ -85,6 +100,7 @@ jobs:
             dist-${{ runner.os }}-ghc${{ env.GHC_VERSION }}-master-
 
       - name: Build webapi and worker
+        id: build
         run: |
           # CABAL_FLAGS is deliberately unquoted: it is a list of flags, and
           # quoting it would hand cabal one argument with a space in it.
@@ -97,17 +113,25 @@ jobs:
         if: always()
         run: rm -rf dist-newstyle/tmp
 
-      # save right after the build so a failing test run doesn't throw away
-      # the compilation work
+      # Save right after the build so a failing test run doesn't throw away the
+      # compilation work -- but only if the build itself finished. `always()`
+      # alone also fires on a cancelled run, and a cancelled run has a
+      # half-written tree: one cancelled here saved an 8KB dist-newstyle, and
+      # because restore-keys take the newest prefix match it shadowed the good
+      # 31MB entry and cost the next run a full rebuild of the local packages.
+      # The same hazard applies to the store, where a partial save under the
+      # exact key could never be corrected.
       - name: Save cabal store
-        if: always() && steps.cabal-store.outputs.cache-hit != 'true'
+        if: always() && steps.build.outcome == 'success' && steps.cabal-store.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: ${{ env.CABAL_DIR }}
-          key: cabal-${{ runner.os }}-ghc${{ env.GHC_VERSION }}-${{ hashFiles('cabal.project', 'cabal.project.freeze', 'op-*/*.cabal') }}
+          path: |
+            ${{ env.CABAL_DIR }}
+            ${{ steps.setup.outputs.cabal-store }}
+          key: cabal-v2-${{ runner.os }}-ghc${{ env.GHC_VERSION }}-${{ hashFiles('cabal.project', 'cabal.project.freeze', 'op-*/*.cabal') }}
 
       - name: Save build artifacts
-        if: always()
+        if: always() && steps.build.outcome == 'success'
         uses: actions/cache/save@v6
         with:
           path: dist-newstyle
