@@ -32,7 +32,24 @@
 #     --repo AxelUlmestig/organize.party \
 #     --ref refs/heads/master \
 #     --ttl 10800 \
-#     --service-account <id>
+#     --service-account <email>
+#
+#   # A second binding, because GitHub does not spell the subject the same way
+#   # for every job. A job that names an `environment:` gets
+#   # `repo:owner/name:environment:<name>` instead of the ref form above --
+#   # so the one binding authorizes `image` and refuses `apply`, which is
+#   # exactly how this failed the first time it ran.
+#   #
+#   # Note what this subject does NOT carry: a branch. Any ref dispatching a
+#   # job in the `production` environment presents this same string. What keeps
+#   # that honest is the environment's own deployment-branch policy, set to
+#   # `master` in the repo settings -- so that policy is not belt-and-braces
+#   # here, it is the only thing bounding which ref can deploy. Removing it
+#   # silently widens this binding to every branch.
+#   fpcloud --project organizeparty federation github add \
+#     --subject repo:AxelUlmestig/organize.party:environment:production \
+#     --ttl 10800 \
+#     --service-account <email>
 #
 # Then, in the repo's settings:
 #   - variables FPCLOUD_DEPLOY_SA (that email, not the uuid beside it: the
@@ -41,7 +58,11 @@
 #     organization's opaque id — the registry path is built from it), and
 #     SMTP_SERVER and SMTP_PORT, which name a relay and a well-known port and
 #     hide nothing
-#   - a `production` environment holding TF_STATE_ACCESS_KEY_ID,
+#   - that `production` environment restricted, under its deployment branch
+#     and tag rules, to `master` alone. See the second federation binding
+#     above: it is what stops a branch minting a deploy credential, and
+#     nothing else does
+#   - the same `production` environment holding TF_STATE_ACCESS_KEY_ID,
 #     TF_STATE_SECRET_ACCESS_KEY (the state bucket's scoped key) and
 #     SMTP_LOGIN and SMTP_PASSWORD. Those two are the pair SMTP AUTH is made
 #     of, and with SES the login is an IAM access key id — which is why
