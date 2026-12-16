@@ -2,22 +2,20 @@
 FROM haskell:9.10.3-bookworm AS build-server
 WORKDIR /
 
-# Install dependencies for adding the PostgreSQL repository
-RUN apt-get update && apt-get install -y curl ca-certificates gnupg lsb-release
-
-# Add PostgreSQL repository
-RUN curl https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor | tee /etc/apt/trusted.gpg.d/apt.postgresql.org.gpg >/dev/null
-RUN echo "deb http://apt.postgresql.org/pub/repos/apt/ $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list
-
+# See op-webapi/Dockerfile: libpq-dev is the whole postgres requirement for a
+# build, and the PGDG repository it used to come from was never needed.
 RUN apt-get update && apt-get install -y \
+    ca-certificates \
     libgmp10 \
-    postgresql-18 \
-    postgresql-client-18 \
-    libpq5 \
     libpq-dev \
     zlib1g-dev \
     libzstd-dev \
-    pkg-config
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+# Ahead of the COPYs: the package index does not depend on this project, so
+# fetching it belongs in a layer that a touched .cabal file cannot invalidate.
+RUN cabal update
 
 COPY op-webapi/op-webapi.cabal /op-webapi/
 COPY op-cache/op-cache.cabal /op-cache/
@@ -27,20 +25,13 @@ COPY op-aws/op-aws.cabal /op-aws/
 COPY cabal.project /
 COPY cabal.project.freeze /
 
-RUN cabal update
+# Named as targets rather than left as dependencies -- see op-webapi's copy.
+# op-cache is absent because op-worker does not depend on it.
+RUN cabal build op-worker op-db op-aws --only-dependencies
 
-# Remove zlib constraints if needed
-RUN if [ -f cabal.project.freeze ]; then \
-    grep -v "zlib" cabal.project.freeze > cabal.project.freeze.tmp && \
-    mv cabal.project.freeze.tmp cabal.project.freeze || true; \
-    fi
-
-RUN cabal build op-worker op-db op-cache op-aws --only-dependencies
-
-COPY op-webapi/src /op-webapi/src
-COPY op-cache/src /op-cache/src
-COPY op-db/src /op-db/src
+# op-worker depends on op-aws and op-db, and on neither op-webapi nor op-cache.
 COPY op-worker/src /op-worker/src
+COPY op-db/src /op-db/src
 COPY op-aws/src /op-aws/src
 
 # Build the executable

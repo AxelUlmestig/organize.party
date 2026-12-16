@@ -9,6 +9,24 @@ terraform {
       version = "= 0.310.0"
     }
   }
+
+  backend "s3" {
+    bucket = "tfstate-organizeparty-pdm-web"
+    key    = "organizeparty/terraform.tfstate"
+    region = "garage"
+
+    endpoints = { s3 = "https://s3.cloud.fogpipe.com" }
+
+    # Garage is S3-compatible, not AWS: there is no STS, no IMDS and no
+    # account id to look up, and buckets are addressed by path.
+    use_path_style              = true
+    skip_credentials_validation = true
+    skip_region_validation      = true
+    skip_requesting_account_id  = true
+    skip_metadata_api_check     = true
+
+    use_lockfile = true
+  }
 }
 
 provider "fpcloud" {
@@ -53,26 +71,43 @@ variable "image_tag" {
   }
 }
 
-variable "smtp" {
-  type = object({
-    server   = string
-    port     = string
-    login    = string
-    password = string
-  })
-  description = <<-EOT
-    Outbound mail is deliberately left unconfigured: the defaults let the
-    worker start but every send fails at the TLS handshake. The worker
-    validates the certificate of any server that isn't localhost, so only a
-    real relay can serve it. Note that bounce handling only works with AWS SES,
-    the app learns about dead addresses from SES notifications over SNS.
-  EOT
-  default = {
-    server   = "smtp.invalid"
-    port     = "587"
-    login    = "unconfigured"
-    password = "unconfigured"
-  }
+# Outbound mail, as four plain strings rather than one object: these carry the
+# same names the worker reads them under and that .env spells them with, so
+# there is one vocabulary for the relay across the app, local dev and CI, and
+# nothing has to be assembled into a literal to be handed over.
+#
+# Deliberately left unconfigured by default: the defaults let the worker start
+# but every send fails at the TLS handshake, because it validates the
+# certificate of any server that isn't localhost, so only a real relay can
+# serve it. Note that bounce handling only works with AWS SES, where the app
+# learns about dead addresses from SES notifications over SNS.
+#
+# Being defaults, an unset one is silently accepted -- that is the point here,
+# but it means a deploy meant to carry real credentials and missing one of
+# these reports nothing and simply cannot send.
+variable "smtp_server" {
+  type    = string
+  default = "smtp.invalid"
+}
+
+variable "smtp_port" {
+  type    = string
+  default = "587"
+}
+
+# sensitive, like the password: SMTP AUTH is the pair, and with SES the login
+# is an IAM access key id. main.tf already treats it as one, putting it through
+# fpcloud_secret and secret_env rather than plain env.
+variable "smtp_login" {
+  type      = string
+  sensitive = true
+  default   = "unconfigured"
+}
+
+variable "smtp_password" {
+  type      = string
+  sensitive = true
+  default   = "unconfigured"
 }
 
 variable "offsite_backup" {
@@ -240,8 +275,8 @@ resource "fpcloud_app" "worker" {
 
   env = {
     LOG_LEVEL      = "LevelInfo"
-    SMTP_SERVER    = var.smtp.server
-    SMTP_PORT      = var.smtp.port
+    SMTP_SERVER    = var.smtp_server
+    SMTP_PORT      = var.smtp_port
     AWS_REGION     = fpcloud_bucket.photos.region
     S3_ENDPOINT    = fpcloud_bucket.photos.endpoint
     S3_BUCKET      = fpcloud_bucket.photos.global_alias
@@ -263,13 +298,13 @@ resource "fpcloud_app" "worker" {
 resource "fpcloud_secret" "smtp_login" {
   project = fpcloud_project.organizeparty.id
   name    = "smtp-login"
-  value   = var.smtp.login
+  value   = var.smtp_login
 }
 
 resource "fpcloud_secret" "smtp_password" {
   project = fpcloud_project.organizeparty.id
   name    = "smtp-password"
-  value   = var.smtp.password
+  value   = var.smtp_password
 }
 
 # A key per app, each half its own secret so the app gets it as two variables.

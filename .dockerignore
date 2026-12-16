@@ -1,0 +1,37 @@
+# An allowlist, not a deny-list. The two Dockerfiles copy a small, explicit set
+# of paths, so everything else is excluded by default — which keeps the context
+# small and, more to the point, keeps infra/terraform.tfstate and .env out of it.
+# A file dropped in the repo tomorrow is excluded until someone says otherwise.
+*
+
+!cabal.project
+!cabal.project.freeze
+!op-aws
+!op-cache
+!op-db
+!op-webapi
+!op-worker
+!frontend
+!scripts
+!db
+
+# Build output and installed packages inside the allowed directories. All of it
+# is gitignored, so CI never has it; excluding it here is what makes a local
+# build see the same context CI does. The image rebuilds each one itself.
+**/dist-newstyle
+frontend/elm-stuff
+frontend/node_modules
+
+# The frontend build writes these, and build-frontend.sh runs inside the image.
+# Without them a developer who has built locally ships their stale elm.js next
+# to the hashed one the image produces. Same list as .gitignore's.
+frontend/index.html
+frontend/static/elm*.js
+frontend/static/style.*.css
+frontend/static/expanding-textarea.*.css
+frontend/static/about.*.css
+frontend/static/datepicker.*.css
+frontend/static/navbar.*.css
+
+# Playwright suite — 23 MB, and no stage of either image runs it
+frontend/test
