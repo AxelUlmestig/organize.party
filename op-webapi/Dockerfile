@@ -2,22 +2,23 @@
 FROM haskell:9.10.3-bookworm AS build-server
 WORKDIR /
 
-# Install dependencies for adding the PostgreSQL repository
-RUN apt-get update && apt-get install -y curl ca-certificates gnupg lsb-release
-
-# Add PostgreSQL repository
-RUN curl https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor | tee /etc/apt/trusted.gpg.d/apt.postgresql.org.gpg >/dev/null
-RUN echo "deb http://apt.postgresql.org/pub/repos/apt/ $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list
-
+# libpq-dev is the only postgres piece a build needs: it carries the headers and
+# the .so that postgresql-libpq links against. Bookworm's is 15, and the runtime
+# image's libpq5 is 17 — which is the safe direction, since libpq.so.5 only ever
+# gains symbols. The server package and the PGDG repository that used to be here
+# were never needed to compile anything.
 RUN apt-get update && apt-get install -y \
+    ca-certificates \
     libgmp10 \
-    postgresql-18 \
-    postgresql-client-18 \
-    libpq5 \
     libpq-dev \
     zlib1g-dev \
     libzstd-dev \
-    pkg-config
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+# Ahead of the COPYs: the package index does not depend on this project, so
+# fetching it belongs in a layer that a touched .cabal file cannot invalidate.
+RUN cabal update
 
 COPY op-webapi/op-webapi.cabal /op-webapi/
 COPY op-cache/op-cache.cabal /op-cache/
@@ -27,20 +28,17 @@ COPY op-aws/op-aws.cabal /op-aws/
 COPY cabal.project /
 COPY cabal.project.freeze /
 
-RUN cabal update
+# Every local package this image builds is named as a TARGET, not left to be
+# picked up as a dependency: `--only-dependencies` builds a local dependency
+# rather than skipping it, and their sources are not copied until below.
+RUN cabal build op-webapi op-cache op-db op-aws --only-dependencies
 
-# Remove zlib constraints if needed
-RUN if [ -f cabal.project.freeze ]; then \
-    grep -v "zlib" cabal.project.freeze > cabal.project.freeze.tmp && \
-    mv cabal.project.freeze.tmp cabal.project.freeze || true; \
-    fi
-
-RUN cabal build op-webapi op-db op-cache op-aws --only-dependencies
-
+# op-webapi depends on op-aws, op-cache and op-db. op-worker's sources are not
+# in that graph, so copying them here only cost the dependency layers their
+# cache every time the worker changed.
 COPY op-webapi/src /op-webapi/src
 COPY op-cache/src /op-cache/src
 COPY op-db/src /op-db/src
-COPY op-worker/src /op-worker/src
 COPY op-aws/src /op-aws/src
 
 # Build the executable
@@ -49,31 +47,11 @@ RUN cabal build op-webapi
 # Copy the actual binary from the dist directory, not the symlink
 RUN cp $(cabal list-bin op-webapi) /op-webapi/webapi-real
 
-# Create a minimal runtime image for the server
-FROM debian:bullseye-slim AS server-runtime
-WORKDIR /op-webapi
-
-# Install only runtime dependencies (much smaller than build dependencies)
-RUN apt-get update && apt-get install -y \
-    libpq5 \
-    libgmp10 \
-    zlib1g \
-    libzstd1 \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy the actual binary, not the symlink
-COPY --from=build-server /op-webapi/webapi-real /op-webapi/webapi
-
 # build the frontend
 FROM node:24-alpine AS build-frontend
 WORKDIR /
 
 RUN apk update && apk add --no-cache curl make
-
-# RUN curl -L -o elm.gz https://github.com/elm/compiler/releases/download/0.19.1/binary-for-linux-64-bit.gz \
-#   && gunzip elm.gz \
-#   && chmod +x elm \
-#   && mv elm /usr/local/bin/
 
 # 0.19.2 publishes an official arm64 binary, so the third-party fork that
 # used to cover that architecture is no longer needed
@@ -89,7 +67,6 @@ RUN ARCH=$(uname -m) && \
     gunzip elm.gz && \
     chmod +x elm && \
     mv elm /usr/local/bin/
-# RUN npm install -g elm@0.19.1-5 uglify-js
 RUN npm install -g uglify-js
 
 COPY frontend/ /frontend/

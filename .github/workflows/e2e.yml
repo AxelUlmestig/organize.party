@@ -1,0 +1,210 @@
+name: e2e tests
+
+on:
+  # runs on master to keep a warm cache that new branches can fall back to.
+  # github scopes caches per branch and lets a branch read its base branch's
+  # and the default branch's, so this run is the only thing seeding the pool
+  # every new branch starts from — it is not here for the testing.
+  push:
+    branches: [master]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  # deploy.yml runs the same suite before it applies
+  workflow_call:
+
+concurrency:
+  group: e2e-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GHC_VERSION: '9.10.3'
+  CABAL_VERSION: '3.14.2.0'
+  # must match frontend/elm.json: elm refuses to build a project pinned to
+  # a different compiler
+  ELM_VERSION: '0.19.2'
+  # keep everything cabal downloads/builds in one predictable directory so it
+  # can be cached in one go (hackage index, package tarballs, package store)
+  CABAL_DIR: ${{ github.workspace }}/.cabal
+  # the tests only care that the binaries work, not that they're fast, and -O2
+  # on the local packages is a few minutes of CI time. dependencies still come
+  # from the cached store built with the project's normal flags.
+  CABAL_FLAGS: --ghc-options=-O0
+
+jobs:
+  playwright:
+    # skip draft PRs, but still build them once they're marked ready for review
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpq-dev zlib1g-dev libzstd-dev pkg-config
+
+      - uses: haskell-actions/setup@v2
+        with:
+          ghc-version: ${{ env.GHC_VERSION }}
+          cabal-version: ${{ env.CABAL_VERSION }}
+
+      # ---------------------------------------------------------------------
+      # caches
+      #
+      # github scopes caches per branch, and lets a branch also read the caches
+      # of its base branch and of the default branch. so a PR first tries its
+      # own cache, then falls back to master's, which is what the `push: master`
+      # trigger above keeps warm. nothing else is needed to get that behaviour.
+      # ---------------------------------------------------------------------
+      - name: Restore cabal store
+        id: cabal-store
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CABAL_DIR }}
+          key: cabal-${{ runner.os }}-ghc${{ env.GHC_VERSION }}-${{ hashFiles('cabal.project', 'cabal.project.freeze', 'op-*/*.cabal') }}
+          restore-keys: |
+            cabal-${{ runner.os }}-ghc${{ env.GHC_VERSION }}-
+
+      - name: Restore build artifacts
+        uses: actions/cache/restore@v6
+        with:
+          path: dist-newstyle
+          key: dist-${{ runner.os }}-ghc${{ env.GHC_VERSION }}-${{ github.head_ref || github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            dist-${{ runner.os }}-ghc${{ env.GHC_VERSION }}-${{ github.head_ref || github.ref_name }}-
+            dist-${{ runner.os }}-ghc${{ env.GHC_VERSION }}-master-
+
+      - name: Build webapi and worker
+        run: |
+          # CABAL_FLAGS is deliberately unquoted: it is a list of flags, and
+          # quoting it would hand cabal one argument with a space in it.
+          cabal update
+          cabal build $CABAL_FLAGS op-webapi op-worker
+          echo "WEBAPI_BIN=$(cabal list-bin $CABAL_FLAGS op-webapi)" >> "$GITHUB_ENV"
+          echo "WORKER_BIN=$(cabal list-bin $CABAL_FLAGS op-worker)" >> "$GITHUB_ENV"
+
+      - name: Drop scratch files before caching
+        if: always()
+        run: rm -rf dist-newstyle/tmp
+
+      # save right after the build so a failing test run doesn't throw away
+      # the compilation work
+      - name: Save cabal store
+        if: always() && steps.cabal-store.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CABAL_DIR }}
+          key: cabal-${{ runner.os }}-ghc${{ env.GHC_VERSION }}-${{ hashFiles('cabal.project', 'cabal.project.freeze', 'op-*/*.cabal') }}
+
+      - name: Save build artifacts
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: dist-newstyle
+          key: dist-${{ runner.os }}-ghc${{ env.GHC_VERSION }}-${{ github.head_ref || github.ref_name }}-${{ github.sha }}
+
+      # ---------------------------------------------------------------------
+      # frontend
+      # ---------------------------------------------------------------------
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Cache elm packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.elm
+          key: elm-${{ runner.os }}-${{ hashFiles('frontend/elm.json') }}
+          restore-keys: elm-${{ runner.os }}-
+
+      - name: Install elm
+        run: |
+          curl -sL -o elm.gz "https://github.com/elm/compiler/releases/download/${ELM_VERSION}/elm-${ELM_VERSION}-linux-x64.gz"
+          gunzip elm.gz
+          chmod +x elm
+          sudo mv elm /usr/local/bin/elm
+
+      - name: Build frontend
+        run: ./scripts/build-frontend.sh
+
+      # ---------------------------------------------------------------------
+      # supporting services
+      # ---------------------------------------------------------------------
+      - name: Start database, mailhog and filehost
+        run: |
+          cp .env.example .env
+          # the db service runs as ${UID:-1000}, and neither is exported on a
+          # runner — so without this it runs as 1000 while the checkout and the
+          # bind-mounted repo belong to the runner user. Give it the real ids,
+          # which is what a developer's shell does.
+          echo "UID=$(id -u)" >> .env
+          echo "GID=$(id -g)" >> .env
+          docker compose up -d db pgbouncer mailhog filehost
+          ./scripts/wait-for-db.sh
+          docker compose exec -T db sqitch --chdir db deploy --mode change --verify
+
+      - name: Start webapi and worker
+        env:
+          HOST_URL: http://localhost:8081
+          DB_HOST: localhost
+          DB_PORT: 6432
+          LISTEN_DB_HOST: localhost
+          LISTEN_DB_PORT: 5432
+          LOG_LEVEL: LevelDebug
+          SMTP_SERVER: localhost
+          SMTP_PORT: 1025
+          # the webapi builds an aws env at startup, so it needs to find *some*
+          # credentials. nothing in the test suite talks to aws.
+          AWS_ACCESS_KEY_ID: dummy
+          AWS_SECRET_ACCESS_KEY: dummy
+          AWS_REGION: eu-north-1
+        run: |
+          "$WEBAPI_BIN" > webapi.log 2>&1 &
+          "$WORKER_BIN" > worker.log 2>&1 &
+          for _ in $(seq 1 60); do
+            if curl -sf http://localhost:8081 > /dev/null; then
+              echo "webapi is up"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "webapi never became reachable" >&2
+          cat webapi.log >&2
+          exit 1
+
+      # ---------------------------------------------------------------------
+      # tests
+      # ---------------------------------------------------------------------
+      - name: Cache playwright browsers
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('frontend/test/package-lock.json') }}
+
+      - name: Install playwright
+        working-directory: frontend/test
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run playwright tests
+        working-directory: frontend/test
+        run: npx playwright test test.spec.ts --project chromium
+
+      - name: Collect logs
+        if: failure()
+        run: |
+          echo '::group::webapi'; cat webapi.log; echo '::endgroup::'
+          echo '::group::worker'; cat worker.log; echo '::endgroup::'
+          echo '::group::docker'; docker compose logs --no-color; echo '::endgroup::'
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: playwright-report
+          path: |
+            frontend/test/playwright-report
+            frontend/test/test-results
+          retention-days: 7

@@ -1,0 +1,169 @@
+# Deploy organize.party to Fogpipe Cloud.
+#
+# Triggered by hand, not by merging. A deploy rolls both apps and runs the
+# migration in the webapi's release command, which is not something a README
+# fix should set off — and with the trigger manual, nothing has to work out
+# whether a commit was worth deploying.
+#
+# Leave dry_run on to read the plan, then run it again with dry_run off to
+# apply. That is the review step: the OIDC binding is scoped to master, so a
+# pull request cannot mint a credential and cannot plan.
+#
+# One-time setup this needs, none of which lives in the repo. Run it with an
+# account that has `owner`; `editor` cannot manage service accounts or IAM.
+#
+#   fpcloud --project organizeparty sa create deployer
+#   fpcloud --project organizeparty sa list        # note the frozen id
+#
+#   # `editor`, not the app.deployer/registry.writer pair the docs give for a
+#   # plain `fpcloud app deploy`: this workflow applies the whole project —
+#   # database, apps, buckets, secrets — so it needs the scope, not the two
+#   # verbs. It still cannot grant roles or delete the project.
+#   fpcloud --project organizeparty iam grant \
+#     --member serviceAccount:<id> --role editor
+#
+#   # --ref keeps a pull request from minting this credential at all: GitHub
+#   # signs a PR job's token with subject `repo:owner/name:pull_request`, which
+#   # this binding does not match. --ttl because a credential lives 15 minutes
+#   # by default and the image job's first (uncached) build runs well past
+#   # that, so the push at the end would fail on an expired login. 12h is the
+#   # ceiling.
+#   fpcloud --project organizeparty federation github add \
+#     --repo AxelUlmestig/organize.party \
+#     --ref refs/heads/master \
+#     --ttl 10800 \
+#     --service-account <id>
+#
+# Then, in the repo's settings:
+#   - variables FPCLOUD_DEPLOY_SA (that frozen id) and FPCLOUD_ORG (the
+#     organization's opaque id — the registry path is built from it)
+#   - a `production` environment holding TF_STATE_ACCESS_KEY_ID,
+#     TF_STATE_SECRET_ACCESS_KEY (the state bucket's scoped key) and
+#     TF_VAR_SMTP (the smtp object as JSON, since it is an object variable)
+#
+# And the state bucket itself, plus the backend block in infra/main.tf that
+# names it. Until that exists, preflight stops the run.
+name: deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Stop after the plan instead of applying it
+        type: boolean
+        default: true
+
+# Two applies at once would collide on the state lock and the second would
+# simply fail. Queue them instead, and never cancel one halfway.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # First, because a pin the platform refuses should cost ten seconds rather
+  # than a full image build and a confusing error inside apply.
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: ./scripts/check-fpcloud-pin.sh
+
+      # Until the state bucket exists and infra/main.tf names it, `tofu init`
+      # here would quietly start from empty local state — and an apply from
+      # empty state does not update the deployment, it tries to build a second
+      # one beside it. Refuse rather than discover that halfway through.
+      - name: Refuse to run without remote state
+        run: |
+          grep -q 'backend "s3"' infra/main.tf || {
+            echo "::error::infra/main.tf declares no s3 backend. CI has no state to read,"
+            echo "::error::so an apply would try to create a second copy of everything."
+            exit 1
+          }
+
+  # The same suite the pull request ran. It builds from source on the runner
+  # rather than against the image, so it does not wait for the build.
+  test:
+    needs: preflight
+    uses: ./.github/workflows/e2e.yml
+
+  image:
+    needs: preflight
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: fogpipe/cloud-actions/auth@v1
+        with:
+          service-account: ${{ vars.FPCLOUD_DEPLOY_SA }}
+      - uses: fogpipe/cloud-actions/registry-login@v1
+        id: registry
+
+      - uses: docker/setup-buildx-action@v4
+
+      - id: tag
+        run: echo "tag=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      # The expensive layer is the dependency build, and it lives in a stage
+      # the final image throws away — so mode=max, which exports every stage,
+      # and not the default, which exports only what shipped. The cache is an
+      # ordinary repository in the project, one per image so they cannot
+      # invalidate each other. ignore-error keeps a registry that will not
+      # take the cache costing us a cold build rather than a failed deploy.
+      - name: Build and push
+        env:
+          REPO: ${{ steps.registry.outputs.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          for app in webapi worker; do
+            docker buildx build \
+              --platform linux/amd64 \
+              -f "op-$app/Dockerfile" \
+              --cache-from "type=registry,ref=$REPO/buildcache-$app" \
+              --cache-to   "type=registry,ref=$REPO/buildcache-$app,mode=max,ignore-error=true" \
+              --push -t "$REPO/$app:$TAG" .
+          done
+
+  apply:
+    needs: [preflight, test, image]
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      # the s3 backend cannot use OIDC, so this one key really is stored
+      AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_SECRET_ACCESS_KEY }}
+      TF_VAR_org: ${{ vars.FPCLOUD_ORG }}
+      TF_VAR_image_tag: ${{ needs.image.outputs.tag }}
+      TF_VAR_smtp: ${{ secrets.TF_VAR_SMTP }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: fogpipe/cloud-actions/auth@v1
+        with:
+          service-account: ${{ vars.FPCLOUD_DEPLOY_SA }}
+
+      - uses: opentofu/setup-opentofu@v2
+        with:
+          tofu_version: 1.10.5
+          tofu_wrapper: false
+
+      # no -upgrade: the committed lock decides the version and verifies the
+      # download. A config whose constraint has moved without its lock fails
+      # here, naming the fix, rather than resolving something unverified.
+      - run: tofu -chdir=infra init -input=false
+
+      - run: tofu -chdir=infra plan -input=false
+
+      - name: Apply
+        if: ${{ !inputs.dry_run }}
+        run: tofu -chdir=infra apply -input=false -auto-approve
