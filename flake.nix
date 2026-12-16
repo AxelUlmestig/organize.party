@@ -17,21 +17,33 @@
         inherit system;
       };
 
-      haskellPackages = pkgs.haskellPackages;
+      # An exact GHC release, not nixpkgs' default. The default is a
+      # post-9.12.4 snapshot carrying base 4.21.3.0, a version no released GHC
+      # ships -- and cabal.project.freeze pins base, so a freeze written
+      # against it is unsatisfiable inside haskell:9.12.4-bookworm, which
+      # carries 4.21.2.0. 9.10.3 is a plain release on both sides, so one
+      # freeze file is valid in the dev shell and in the images.
+      haskellPackages = pkgs.haskell.packages.ghc9103;
 
     in
     {
       devShell = pkgs.mkShell {
         buildInputs = [
-          pkgs.nodejs_20
+          pkgs.nodejs_24
           # All Haskell tools from the same package set
           haskellPackages.ghc
-          haskellPackages.cabal-install
+          # HLS compiles your code, so it is the one tool that has to be built
+          # against the same compiler
           haskellPackages.haskell-language-server
-          haskellPackages.hlint
-          haskellPackages.stylish-haskell
-          haskellPackages.fourmolu  # If you use formatters
-          haskellPackages.hoogle    # Documentation
+          # The rest are standalone executables. Hydra builds and caches them
+          # against nixpkgs' default compiler and not against ghc9103, so
+          # taking them from the top level is what keeps `nix develop` a
+          # download instead of an afternoon.
+          pkgs.cabal-install
+          pkgs.hlint
+          pkgs.stylish-haskell
+          pkgs.fourmolu
+          pkgs.haskellPackages.hoogle
 
           pkgs.elmPackages.elm
           pkgs.elmPackages.elm-format
