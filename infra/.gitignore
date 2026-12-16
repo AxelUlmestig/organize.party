@@ -5,3 +5,6 @@ terraform.tfstate
 terraform.tfstate.backup
 terraform.tfstate.*.backup
 *.tfvars
+# *.tfvars does not match a .bak suffix, and a backup of secrets.auto.tfvars
+# holds exactly the credentials the original does
+*.tfvars.bak
