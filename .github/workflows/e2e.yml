@@ -34,7 +34,14 @@ jobs:
   playwright:
     # skip draft PRs, but still build them once they're marked ready for review
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest. Playwright matches the host OS against a table
+    # of per-platform browser downloads, and a release only knows the distros
+    # that existed when it shipped: 1.54.1 covers ubuntu 20.04, 22.04 and 24.04,
+    # so the day `ubuntu-latest` became 26.04 every browser stopped resolving --
+    # chromium and firefox alike, since the lookup is per platform, not per
+    # browser. Moving this label is a decision to make with the Playwright pin,
+    # not something to inherit from GitHub on their schedule.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
 
     steps:
