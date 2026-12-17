@@ -37,8 +37,8 @@
 #   # A second binding, because GitHub does not spell the subject the same way
 #   # for every job. A job that names an `environment:` gets
 #   # `repo:owner/name:environment:<name>` instead of the ref form above --
-#   # so the one binding authorizes `image` and refuses `apply`, which is
-#   # exactly how this failed the first time it ran.
+#   # so the one binding authorizes `image` and `image-test` but refuses
+#   # `apply`, which is exactly how this failed the first time it ran.
 #   #
 #   # Note what this subject does NOT carry: a branch. Any ref dispatching a
 #   # job in the `production` environment presents this same string. What keeps
@@ -112,12 +112,6 @@ jobs:
             exit 1
           }
 
-  # The same suite the pull request ran. It builds from source on the runner
-  # rather than against the image, so it does not wait for the build.
-  test:
-    needs: preflight
-    uses: ./.github/workflows/e2e.yml
-
   image:
     needs: preflight
     runs-on: ubuntu-latest
@@ -160,8 +154,175 @@ jobs:
               --push -t "$REPO/$app:$TAG" .
           done
 
+  # The artifact, not the source. The pull request suite compiles the binaries
+  # on the runner and runs them out of the checkout, which says the code is
+  # good -- a different claim from the images being good. Everything between
+  # the two went untested and is exactly what a deploy ships: the Dockerfiles'
+  # own dependency pinning, the runtime stage's shared libraries, the frontend
+  # baked into the webapi image rather than built beside it, the `USER nobody`
+  # the binaries really run as, and the release command that migrates the
+  # database.
+  #
+  # So this job compiles nothing -- no GHC, no elm, no cabal cache. It pulls
+  # the two images the job above pushed and drives them with the same
+  # playwright suite, unchanged: the spec addresses the stack over localhost,
+  # and host networking puts the containers exactly there.
+  image-test:
+    needs: [preflight, image]
+    # Pinned for the same reason e2e.yml pins it: playwright resolves browser
+    # downloads through a per-platform table baked into each release, so the
+    # runner image moving underneath a pinned browser set is a breaking change.
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      # No pgbouncer, though the pull request suite runs one. The platform
+      # hands an app a single url and the worker opens its LISTEN connection
+      # on that same url, so one direct connection is what production looks
+      # like; the pool is a local-development arrangement.
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/events
+    steps:
+      - uses: actions/checkout@v7
+
+      # Reaching the registry needs a credential, and the `image` job's login
+      # does not survive into this one. Same ref-scoped federation binding:
+      # this job names no environment, so GitHub signs it with the
+      # `ref:refs/heads/master` subject rather than the environment form.
+      - uses: fogpipe/cloud-actions/auth@v1
+        with:
+          service-account: ${{ vars.FPCLOUD_DEPLOY_SA }}
+      - uses: fogpipe/cloud-actions/registry-login@v1
+        id: registry
+
+      - name: Pull the images
+        env:
+          REPO: ${{ steps.registry.outputs.repository }}
+          TAG: ${{ needs.image.outputs.tag }}
+        run: |
+          docker pull "$REPO/webapi:$TAG"
+          docker pull "$REPO/worker:$TAG"
+          # every later step wants both, and neither can be read from a job
+          # level `env:` because the repository is a step output
+          echo "REPO=$REPO" >> "$GITHUB_ENV"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+      # The database image is the project's own -- postgres plus the
+      # pg_statecharts extensions the migrations install. mailhog is the relay
+      # the worker delivers to, and filehost serves the certificates that the
+      # SES webhook tests have the webapi fetch back.
+      - name: Start database, mailhog and filehost
+        run: |
+          # the db service runs as ${UID:-1000}, and neither is exported on a
+          # runner, so without this it runs as 1000 while the checkout belongs
+          # to the runner user. Give it the real ids, as a developer's shell
+          # would.
+          printf 'UID=%s\nGID=%s\n' "$(id -u)" "$(id -g)" > .env
+          docker compose up -d db mailhog filehost
+          ./scripts/wait-for-db.sh
+
+      # Byte for byte the release_command in infra/main.tf, run in the image
+      # that will run it in production: as `nobody`, with HOME=/nonexistent,
+      # with sqitch and the migrations found where the Dockerfile put them
+      # rather than in a checkout that happens to be lying around. A release
+      # command only the runner can satisfy is one that fails on the deploy.
+      - name: Run the release command
+        run: |
+          docker run --rm --network host -e DATABASE_URL \
+            "$REPO/webapi:$TAG" \
+            sh -c 'sqitch --chdir /db deploy "db:pg://${DATABASE_URL#postgres://}" --mode change --verify'
+
+      # --network host rather than a compose network, so that `localhost` means
+      # the same thing to the containers, to the suite and to the links the
+      # worker writes into its mail. The env mirrors infra/main.tf's two `env`
+      # blocks, less the S3 settings: there is no bucket here, and the suite
+      # exercises the photo paths against the same dummy credentials the pull
+      # request suite gives them.
+      - name: Start webapi and worker
+        run: |
+          docker run -d --name webapi --network host \
+            -e DATABASE_URL \
+            -e HOST_URL=http://localhost:8081 \
+            -e LOG_LEVEL=LevelDebug \
+            -e AWS_ACCESS_KEY_ID=dummy \
+            -e AWS_SECRET_ACCESS_KEY=dummy \
+            -e AWS_REGION=eu-north-1 \
+            "$REPO/webapi:$TAG"
+          docker run -d --name worker --network host \
+            -e DATABASE_URL \
+            -e LOG_LEVEL=LevelDebug \
+            -e SMTP_SERVER=localhost \
+            -e SMTP_PORT=1025 \
+            -e SMTP_LOGIN= \
+            -e SMTP_PASSWORD= \
+            -e AWS_ACCESS_KEY_ID=dummy \
+            -e AWS_SECRET_ACCESS_KEY=dummy \
+            -e AWS_REGION=eu-north-1 \
+            "$REPO/worker:$TAG"
+
+      - name: Wait for them to come up
+        run: |
+          for _ in $(seq 1 60); do
+            # The worker listens on no port, so nothing here would notice it
+            # dying -- and it dies at once on a missing env variable rather
+            # than hanging. Left unchecked the suite runs against a dead
+            # worker, no mail is delivered, and every test that waits for an
+            # email burns its full timeout to say so.
+            if [ "$(docker inspect -f '{{.State.Running}}' worker)" != "true" ]; then
+              echo "the worker exited during startup" >&2
+              docker logs worker >&2
+              exit 1
+            fi
+            if curl -sf http://localhost:8081 > /dev/null; then
+              echo "webapi and worker are up"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "webapi never became reachable" >&2
+          docker logs webapi >&2
+          exit 1
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      # Same key as e2e.yml's, deliberately: the two jobs want the identical
+      # browser set and there is no reason to download it twice.
+      - name: Cache playwright browsers
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('frontend/test/package-lock.json') }}
+
+      - name: Install playwright
+        working-directory: frontend/test
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run playwright tests
+        working-directory: frontend/test
+        run: npx playwright test test.spec.ts --project chromium
+
+      - name: Collect logs
+        if: failure()
+        run: |
+          echo '::group::webapi'; docker logs webapi || true; echo '::endgroup::'
+          echo '::group::worker'; docker logs worker || true; echo '::endgroup::'
+          echo '::group::docker'; docker compose logs --no-color; echo '::endgroup::'
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: playwright-report
+          path: |
+            frontend/test/playwright-report
+            frontend/test/test-results
+          retention-days: 7
+
   apply:
-    needs: [preflight, test, image]
+    needs: [preflight, image, image-test]
     runs-on: ubuntu-latest
     environment: production
     permissions:
