@@ -9,8 +9,6 @@ on:
     branches: [master]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-  # deploy.yml runs the same suite before it applies
-  workflow_call:
 
 concurrency:
   group: e2e-${{ github.head_ref || github.ref }}
